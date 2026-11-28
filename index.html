@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wave City</title>
+<style>
+  :root{color-scheme:dark;--bg:#010108;--fg:#00ffcc;--ink:#d8fff6;--panel:#02100fd9;--line:#00ffcc55;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;font-family:'Consolas','DejaVu Sans Mono','Menlo',monospace;color:var(--ink)}
+  #dot{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:var(--fg);box-shadow:0 0 8px var(--fg);pointer-events:none}
+  #mode{position:fixed;left:12px;bottom:12px;font-size:12px;color:var(--fg);opacity:.8;pointer-events:none;max-width:60vw}
+  #info{position:fixed;left:12px;top:calc(92px + env(safe-area-inset-top,0px));max-width:360px;padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:6px;font-size:13px;line-height:1.55;pointer-events:none}
+  #info b{display:block;font-size:15px;margin-bottom:4px}
+  #info i{display:block;margin-top:8px;font-style:normal;opacity:.75;font-size:12px}
+  #nav{position:fixed;left:0;right:0;top:env(safe-area-inset-top,0px);display:flex;gap:6px;justify-content:center;flex-wrap:wrap;padding:8px;z-index:4}
+  #nav button{font:inherit;font-size:12px;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:6px 10px;cursor:pointer}
+  #nav button:hover,#nav button:focus-visible{border-color:var(--fg);outline:none;color:var(--fg)}
+  #start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000d;cursor:pointer;text-align:center;font-size:20px;line-height:1.8;text-shadow:0 0 12px var(--fg);z-index:5;padding:20px}
+</style>
+</head>
+<body>
+<div id="dot"></div>
+<div id="nav"></div>
+<div id="info"></div>
+<div id="mode"></div>
+<div id="start">WAVE CITY — nine variations of one effect<br>CLICK TO START &nbsp; WASD = move &nbsp; MOUSE = look &nbsp; SHIFT = run<br>0 = plaza, 2–9 = jump to a district (or use the buttons, right-click frees the mouse)<br>1 / NUMPAD 1 / CAPS LOCK = fly mode (SPACE up, C down, WHEEL zoom)</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x010108);
+scene.fog = new THREE.Fog(0x010108, 70, 300);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.03, 600);
+camera.rotation.order = "YXZ";
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+addEventListener("resize", () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+scene.add(new THREE.AmbientLight(0x8899cc, 0.8));
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), new THREE.MeshStandardMaterial({ color: 0x06081a, roughness: 0.9 }));
+ground.rotation.x = -Math.PI / 2; scene.add(ground);
+const grid = new THREE.GridHelper(520, 104, 0x14503f, 0x0c1c30); grid.position.y = 0.02; scene.add(grid);
+
+// ---------- the wave patterns: each returns 0..1 for tower (i,j) at time t ----------
+const hash = x => { const s = Math.sin(x * 127.1) * 43758.5453; return s - Math.floor(s); };
+const PAT = {
+  ripple:  (i, j, t) => .5 + .5 * Math.sin(t * 2.5 - (i + j) * .45),
+  shock:   (i, j, t, c) => .5 + .5 * Math.sin(t * 3 - Math.hypot(i - c.cx, j - c.cz) * .7),
+  scanner: (i, j, t, c) => { const x = (.5 + .5 * Math.sin(t * .9)) * (c.nx - 1); return Math.exp(-((i - x) ** 2) / 4); },
+  spiral:  (i, j, t, c) => .5 + .5 * Math.sin(t * 2.2 + Math.atan2(j - c.cz, i - c.cx) * 3 - Math.hypot(i - c.cx, j - c.cz) * .35),
+  checker: (i, j, t) => .5 + .5 * Math.sin(t * 3 + ((i + j) & 1) * Math.PI),
+  equalizer: (i, j, t) => { const r = hash(i); return Math.pow(.5 + .5 * Math.sin(t * (1.5 + r * 3) + r * 40), 2); },
+  heartbeat: (i, j, t, c) => { const u = (((t * .9 - Math.hypot(i - c.cx, j - c.cz) * .07) % 1) + 1) % 1; return u < .12 ? u / .12 : Math.exp(-(u - .12) * 5); },
+  ocean:   (i, j, t) => .5 + .25 * Math.sin(i * .35 + t * 1.2) + .25 * Math.sin(j * .3 - t * .9 + i * .1),
+  interference: (i, j, t, c) => .5 + .25 * Math.sin(t * 3 - Math.hypot(i - c.nx * .25, j - c.cz) * .6) + .25 * Math.sin(t * 3 - Math.hypot(i - c.nx * .75, j - c.cz) * .6)
+};
+
+// ---------- the recipe: n = towers (x by z), sp = spacing, w = width, h0 = resting height, amp = how far they rise ----------
+const CFG = [
+  { name: "Interference Plaza", pat: "interference", n: [17, 17], sp: 2, w: 1.4, h0: 1, amp: 8, shape: "box", hue: [.17, .45], blocks: [1, 1],
+    info: "Two wave sources placed side by side. Where their ripples meet they add up or cancel out, which makes the moving diamond pattern." },
+  { name: "Classic Ripple", pat: "ripple", n: [12, 12], sp: 2.1, w: 1.4, h0: 1, amp: 6, shape: "box", hue: [.47, .35], blocks: [2, 2],
+    info: "The original: a diagonal wave sweeping across four outlined blocks. The phase depends on row + column." },
+  { name: "Shockwave", pat: "shock", n: [21, 21], sp: 1.6, w: 1.1, h0: 1, amp: 9, shape: "cyl", hue: [.6, .9], blocks: null,
+    info: "Rings expanding outward from the centre. The phase depends on distance from the middle, and the towers are round." },
+  { name: "Scanner Strip", pat: "scanner", n: [30, 6], sp: 1.6, w: 1.2, h0: .6, amp: 10, shape: "box", hue: [0, .12], blocks: [5, 1],
+    info: "A long, narrow grid where one bright band sweeps back and forth, like a radar line or a Cylon eye." },
+  { name: "Pinwheel", pat: "spiral", n: [18, 18], sp: 1.7, w: 1.2, h0: 1, amp: 7, shape: "box", hue: [.75, .52], blocks: null,
+    info: "Spiral arms rotating around the centre. The phase mixes the angle around the middle with the distance from it." },
+  { name: "Checker Slabs", pat: "checker", n: [14, 14], sp: 2.4, w: 2.1, h0: .5, amp: 3.5, shape: "box", hue: [.1, .16], blocks: [2, 2],
+    info: "Short, wide slabs where neighbours move in opposite directions, so the board flips like a chessboard." },
+  { name: "Equalizer Wall", pat: "equalizer", n: [24, 4], sp: 1.3, w: .8, h0: .5, amp: 15, shape: "box", hue: [.33, 0], blocks: null,
+    info: "Tall thin bars, each column bouncing at its own speed, like a music equalizer. Green at rest, red at the peak." },
+  { name: "Heartbeat Field", pat: "heartbeat", n: [15, 15], sp: 2, w: 1.5, h0: 1, amp: 12, shape: "cyl", hue: [.98, .06], blocks: null,
+    info: "A sharp pulse from the centre that fades out slowly, then repeats. It is the same ring idea as the shockwave but with a beat-and-decay curve." },
+  { name: "Ocean Carpet", pat: "ocean", n: [26, 26], sp: 1.3, w: 1, h0: .8, amp: 4, shape: "box", hue: [.5, .62], blocks: null,
+    info: "A big, low, dense field with two slow swells crossing. It reads as water seen from above." }
+];
+
+// ---------- helpers ----------
+const upd = [], dists = [], dummy = new THREE.Object3D(), tmp = new THREE.Color();
+function label(g, txt, x, y, z, col, s) {
+  const c = document.createElement("canvas"); c.width = 768; c.height = 128;
+  const t = c.getContext("2d"); t.font = "bold 54px Consolas,monospace"; t.textAlign = "center"; t.textBaseline = "middle";
+  t.shadowColor = col; t.shadowBlur = 14; t.fillStyle = col; t.fillText(txt, 384, 64);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), fog: false, transparent: true }));
+  sp.scale.set(s * 6, s, 1); sp.position.set(x, y, z); g.add(sp);
+}
+const R = 115;
+CFG.forEach((c, i) => {
+  const a = (i - 1) * Math.PI / 4, x = i ? Math.cos(a) * R : 0, z = i ? Math.sin(a) * R : 0;
+  const th = i ? Math.atan2(-Math.cos(a), -Math.sin(a)) : 0;
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = th; scene.add(g);
+  const [nx, nz] = c.n, W = nx * c.sp, D = nz * c.sp, top = c.h0 + c.amp;
+  const col = new THREE.Color().setHSL(c.hue[0], 1, .55), hex = "#" + col.getHexString();
+  // pad with glowing outline
+  const pad = new THREE.Mesh(new THREE.BoxGeometry(W + 5, .3, D + 5), new THREE.MeshStandardMaterial({ color: 0x0a1020 })); pad.position.y = .15; g.add(pad);
+  const pe = new THREE.LineSegments(new THREE.EdgesGeometry(pad.geometry), new THREE.LineBasicMaterial({ color: col })); pe.position.y = .15; g.add(pe);
+  // outlined blocks (the "Streaming Multiprocessor" look)
+  if (c.blocks) for (let bi = 0; bi < c.blocks[0]; bi++) for (let bj = 0; bj < c.blocks[1]; bj++) {
+    const bw = W / c.blocks[0], bd = D / c.blocks[1];
+    const e = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(bw - .3, top, bd - .3)), new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: .35 }));
+    e.position.set((bi + .5) * bw - W / 2, top / 2, (bj + .5) * bd - D / 2); g.add(e);
+  }
+  // the towers: one InstancedMesh
+  const geo = c.shape === "cyl" ? new THREE.CylinderGeometry(.5, .5, 1, 14) : new THREE.BoxGeometry(1, 1, 1);
+  const im = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial(), nx * nz); im.frustumCulled = false; g.add(im);
+  const ctx = { nx, nz, cx: (nx - 1) / 2, cz: (nz - 1) / 2 }, f = PAT[c.pat];
+  upd.push(t => {
+    let k = 0;
+    for (let i2 = 0; i2 < nx; i2++) for (let j = 0; j < nz; j++, k++) {
+      const v = Math.max(0, Math.min(1, f(i2, j, t, ctx))), h = c.h0 + v * c.amp;
+      dummy.position.set((i2 - ctx.cx) * c.sp, .3 + h / 2, (j - ctx.cz) * c.sp); dummy.scale.set(c.w, h, c.w); dummy.updateMatrix();
+      im.setMatrixAt(k, dummy.matrix);
+      im.setColorAt(k, tmp.setHSL(c.hue[0] + (c.hue[1] - c.hue[0]) * v, 1, .22 + .35 * v));
+    }
+    im.instanceMatrix.needsUpdate = true; im.instanceColor.needsUpdate = true;
+  });
+  label(g, c.name.toUpperCase(), 0, top + 8, 0, hex, 2.4);
+  const recipe = nx + "×" + nz + " towers · " + (c.shape === "cyl" ? "round" : "square") + " · spacing " + c.sp + " · width " + c.w + " · rise " + c.amp + " · pattern “" + c.pat + "”" + (c.blocks ? " · " + c.blocks[0] + "×" + c.blocks[1] + " outlined blocks" : "");
+  dists.push({ name: c.name, info: c.info, recipe, hex, x, z, a, th });
+  if (i) { // road from the plaza
+    const rd = new THREE.Mesh(new THREE.BoxGeometry(R - 50, .06, 1.2), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: .5 }));
+    rd.position.set(Math.cos(a) * R / 2, .05, Math.sin(a) * R / 2); rd.rotation.y = -a; scene.add(rd);
+  }
+});
+
+// ---------- HUD / teleport ----------
+const nav = document.getElementById("nav"), infoEl = document.getElementById("info");
+const keyOf = i => i ? String(i + 1) : "0";
+let vel = new THREE.Vector3(), fly = false; const saved = new THREE.Vector3(0, 1.7, 36);
+function teleport(i) {
+  const d = dists[i], back = i ? 34 : 36, x = i ? d.x - Math.cos(d.a) * back : 0, z = i ? d.z - Math.sin(d.a) * back : back;
+  camera.position.set(x, fly ? Math.max(camera.position.y, 10) : 1.7, z); saved.set(x, 1.7, z); vel.set(0, 0, 0);
+  camera.rotation.y = d.th; camera.rotation.x = 0;
+}
+dists.forEach((d, i) => { const b = document.createElement("button"); b.textContent = keyOf(i) + " " + d.name; b.onclick = ev => { ev.stopPropagation(); teleport(i); b.blur(); }; nav.appendChild(b); });
+let cur = -2;
+function showInfo(i) { if (i === cur) return; cur = i; infoEl.style.display = i < 0 ? "none" : "block"; if (i >= 0) { const d = dists[i]; infoEl.innerHTML = "<b style='color:" + d.hex + "'>" + d.name + "</b>" + d.info + "<i>Recipe: " + d.recipe + "</i>"; } }
+showInfo(0);
+
+// ---------- keyboard / pointer (from your template) ----------
+const keys = {}; const modeEl = document.getElementById("mode");
+const toggleFly = () => {
+  fly = !fly; vel.set(0, 0, 0);
+  if (fly) saved.copy(camera.position); else { camera.position.copy(saved); camera.fov = 75; camera.updateProjectionMatrix(); }
+  modeEl.textContent = fly ? "FLY MODE: WASD move toward where you look, SPACE up, C down, WHEEL zoom, 1 / Numpad 1 / Caps Lock = back to walking" : "";
+};
+let lastCaps = false;
+const capsEvent = ev => { if (ev.code !== "CapsLock" || !ev.getModifierState) return; const now = ev.getModifierState("CapsLock"); if (now !== lastCaps) { lastCaps = now; toggleFly(); } };
+const tp = { Digit0: 0, Numpad0: 0 }; for (let n = 2; n <= 9; n++) { tp["Digit" + n] = n - 1; tp["Numpad" + n] = n - 1; }
+addEventListener("keydown", ev => {
+  keys[ev.code] = true;
+  if ((ev.code === "Numpad1" || ev.code === "Digit1") && !ev.repeat) toggleFly();
+  if (tp[ev.code] !== undefined && !ev.repeat) teleport(tp[ev.code]);
+  if (ev.code === "CapsLock") capsEvent(ev); else if (ev.getModifierState) lastCaps = ev.getModifierState("CapsLock");
+});
+addEventListener("keyup", ev => { keys[ev.code] = false; if (ev.code === "CapsLock") capsEvent(ev); });
+addEventListener("wheel", ev => { if (!fly) return; camera.fov = Math.max(12, Math.min(90, camera.fov + ev.deltaY * 0.03)); camera.updateProjectionMatrix(); }, { passive: true });
+const start = document.getElementById("start");
+const lock = () => { try { const p = renderer.domElement.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (e) {} };
+start.onclick = () => lock();
+renderer.domElement.addEventListener("mousedown", ev => { if (ev.button === 0 && !document.pointerLockElement) lock(); });
+document.addEventListener("pointerlockchange", () => { if (document.pointerLockElement) start.style.display = "none"; });
+document.addEventListener("mousedown", ev => { if (ev.button === 2 && document.pointerLockElement) document.exitPointerLock(); });
+addEventListener("contextmenu", ev => ev.preventDefault());
+addEventListener("mousemove", ev => {
+  if (!document.pointerLockElement) return;
+  camera.rotation.y -= ev.movementX * 0.0022;
+  camera.rotation.x = Math.max(-1.45, Math.min(1.45, camera.rotation.x - ev.movementY * 0.0022));
+});
+
+// ---------- loop ----------
+camera.position.set(0, 1.7, 36);
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+  upd.forEach(f => f(t));
+  const speed = keys.ShiftLeft ? (fly ? 700 : 330) : (fly ? 240 : 130);
+  const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  const yaw = camera.rotation.y, pit = fly ? camera.rotation.x : 0, cp = Math.cos(pit);
+  const u = fly ? (keys.Space ? 1 : 0) - (keys.KeyC ? 1 : 0) : 0;
+  vel.x += (-Math.sin(yaw) * cp * f + Math.cos(yaw) * s) * speed * dt;
+  vel.z += (-Math.cos(yaw) * cp * f - Math.sin(yaw) * s) * speed * dt;
+  vel.y += (Math.sin(pit) * f + u) * speed * dt;
+  vel.multiplyScalar(1 - Math.min(1, 9 * dt));
+  camera.position.x += vel.x * dt; camera.position.z += vel.z * dt;
+  if (fly) camera.position.y += vel.y * dt;
+  const lim = 200;
+  camera.position.x = Math.max(-lim, Math.min(lim, camera.position.x));
+  camera.position.z = Math.max(-lim, Math.min(lim, camera.position.z));
+  if (fly) camera.position.y = Math.max(0.1, Math.min(100, camera.position.y));
+  else camera.position.y = 1.7 + Math.sin(performance.now() * 0.012) * 0.03 * Math.min(1, Math.hypot(vel.x, vel.z) / 4);
+  let best = -1, bd = 1e9;
+  dists.forEach((d, i) => { const dd = Math.hypot(camera.position.x - d.x, camera.position.z - d.z); if (dd < bd && dd < (i ? 48 : 34)) { bd = dd; best = i; } });
+  showInfo(best);
+  renderer.render(scene, camera);
+}
+loop();
+</script>
+</body>
+</html>
